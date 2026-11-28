@@ -76,14 +76,37 @@ fn latest_silence_cut(
     best
 }
 
-/// Join chunk transcripts. Empty chunks add no extra space.
+// Script extensions include shared punctuation such as the ideographic full stop.
+// Hangul is deliberately not included: Korean normally separates words.
+fn unspaced_script(c: char) -> bool {
+    static UNSPACED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{scx:Han}\p{scx:Hiragana}\p{scx:Katakana}\p{scx:Bopomofo}\p{scx:Thai}\p{scx:Lao}\p{scx:Khmer}\p{scx:Myanmar}]")
+            .expect("valid Unicode script classes")
+    });
+    UNSPACED.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// Preserve explicit word breaks; infer a separator only where the scripts need one.
 pub fn join_span_texts(parts: &[String]) -> String {
-    parts
-        .iter()
-        .map(|part| part.trim())
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut text = String::new();
+    let mut trailing_space = false;
+    for raw in parts {
+        let part = raw.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let (Some(last), Some(first)) = (text.chars().next_back(), part.chars().next()) {
+            if trailing_space
+                || raw.starts_with(char::is_whitespace)
+                || !(unspaced_script(last) && unspaced_script(first))
+            {
+                text.push(' ');
+            }
+        }
+        text.push_str(part);
+        trailing_space = raw.ends_with(char::is_whitespace);
+    }
+    text
 }
 
 /// Split before the first call when the buffer is longer than `max_samples`.
@@ -212,6 +235,40 @@ mod tests {
                 word = word
             );
         }
+    }
+
+    #[test]
+    fn split_output_respects_script_boundaries() {
+        for (left, right, expected) in [
+            ("東京", "都です", "東京都です"),
+            ("あの", "カメラ", "あのカメラ"),
+            ("你好。", "世界", "你好。世界"),
+            ("ภาษา", "ไทย", "ภาษาไทย"),
+            ("ภาษา ", "ไทย", "ภาษา ไทย"),
+        ] {
+            assert_eq!(decode_pair(left, right), expected);
+        }
+    }
+
+    #[test]
+    fn split_output_separates_space_delimited_words_once() {
+        for (left, right, expected) in [
+            ("hello", "world", "hello world"),
+            (" hello  ", "  world ", "hello world"),
+            ("안녕", "세계", "안녕 세계"),
+        ] {
+            assert_eq!(decode_pair(left, right), expected);
+        }
+    }
+
+    fn decode_pair(left: &str, right: &str) -> String {
+        transcribe_falling_back_to_spans(
+            2,
+            1,
+            |start, _| Ok::<_, ()>(if start == 0 { left } else { right }.into()),
+            Vec::new,
+        )
+        .unwrap()
     }
 
     #[test]
