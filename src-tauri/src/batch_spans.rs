@@ -111,6 +111,23 @@ where
     transcribe_range(0, len)
 }
 
+/// Conflicting detections must not be guessed again from the joined text.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SpanLanguage<'a> {
+    Unknown,
+    Detected(&'a str),
+    Conflicting,
+}
+
+pub(crate) fn span_language<'a>(spans: impl Iterator<Item = Option<&'a str>>) -> SpanLanguage<'a> {
+    let mut evidence = spans.flatten().filter(|s| !s.is_empty() && *s != "auto");
+    match evidence.next() {
+        None => SpanLanguage::Unknown,
+        Some(first) if evidence.all(|next| next == first) => SpanLanguage::Detected(first),
+        Some(_) => SpanLanguage::Conflicting,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +154,25 @@ mod tests {
             start = end;
         }
         spans
+    }
+
+    #[test]
+    fn language_conflict_survives_later_matching_or_unidentified_spans() {
+        for spans in [
+            vec![Some("pt"), Some("en")],
+            vec![Some("en"), Some("pt")],
+            vec![Some("pt"), Some("en"), Some("pt"), None],
+        ] {
+            assert_eq!(span_language(spans.into_iter()), SpanLanguage::Conflicting);
+        }
+        assert_eq!(
+            span_language([Some("pt"), None, Some("pt")].into_iter()),
+            SpanLanguage::Detected("pt")
+        );
+        assert_eq!(
+            span_language([None, Some("auto"), Some("")].into_iter()),
+            SpanLanguage::Unknown
+        );
     }
 
     #[test]

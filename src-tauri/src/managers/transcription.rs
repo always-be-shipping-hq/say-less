@@ -1347,7 +1347,7 @@ impl TranscriptionManager {
                 .unwrap_or_default();
             let mut output_was_translated = false;
             let mut applied_language_hint: Option<String> = None;
-            let mut model_detected_language: Option<String> = None;
+            let mut span_languages = Vec::new();
             if let LoadedEngine::TranscribeCpp(session) = &engine {
                 let model = session.model();
                 let caps = model.capabilities();
@@ -1420,7 +1420,7 @@ impl TranscriptionManager {
                                     .map(|t| {
                                         // Whisper's audio-based LID (auto mode only;
                                         // `None` when a language hint was passed).
-                                        model_detected_language = t.language;
+                                        span_languages.push(t.language);
                                         t.text
                                     })
                                     .map_err(|e| {
@@ -1568,15 +1568,25 @@ impl TranscriptionManager {
                 }
             };
 
-            let output_language = with_model_detected_language(
-                resolve_output_language_evidence(
-                    &settings,
-                    applied_language_hint.as_deref(),
-                    &model_languages,
-                    output_was_translated,
-                ),
-                model_detected_language,
+            use crate::batch_spans::{span_language, SpanLanguage};
+            let resolved = resolve_output_language_evidence(
+                &settings,
+                applied_language_hint.as_deref(),
+                &model_languages,
+                output_was_translated,
             );
+            let output_language = match resolved {
+                OutputLanguageEvidence::Unknown => {
+                    match span_language(span_languages.iter().map(Option::as_deref)) {
+                        SpanLanguage::Conflicting => OutputLanguageEvidence::ConflictingSpans,
+                        SpanLanguage::Detected(language) => {
+                            OutputLanguageEvidence::ModelDetected(language.to_owned())
+                        }
+                        SpanLanguage::Unknown => OutputLanguageEvidence::Unknown,
+                    }
+                }
+                stronger => stronger,
+            };
             debug!("Output language evidence: {:?}", output_language);
 
             (text, output_language, model_languages)
@@ -2396,6 +2406,22 @@ mod tests {
         assert_eq!(
             result,
             "so the weather forecast said it would probably rain throughout the whole weekend"
+        );
+    }
+
+    #[test]
+    fn mixed_spans_do_not_reenable_language_gated_removal_via_text_detection() {
+        let text =
+            "um so the weather forecast said it would probably rain throughout the whole weekend";
+        assert_eq!(
+            post_process_transcription_text(
+                text.to_owned(),
+                &AppSettings::default(),
+                false,
+                &OutputLanguageEvidence::ConflictingSpans,
+                &languages(&["en", "pt"]),
+            ),
+            text,
         );
     }
 

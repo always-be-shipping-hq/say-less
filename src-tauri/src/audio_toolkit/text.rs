@@ -288,6 +288,8 @@ pub enum OutputLanguageEvidence {
     /// the model's supported languages. Weakest accepted evidence.
     TextDetected(String),
     TranslatedToEnglish,
+    /// No single language applies; do not re-detect from the joined text.
+    ConflictingSpans,
     Unknown,
 }
 
@@ -299,7 +301,7 @@ impl OutputLanguageEvidence {
             | Self::ModelDetected(language)
             | Self::TextDetected(language) => Some(language),
             Self::TranslatedToEnglish => Some("en"),
-            Self::Unknown => None,
+            Self::Unknown | Self::ConflictingSpans => None,
         }
     }
 }
