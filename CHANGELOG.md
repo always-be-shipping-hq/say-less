@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Long batch dictations are decoded in bounded pieces so a successful first segment cannot silently replace the whole take. Mixed-language spans no longer let the last language determine filler removal. Joining pieces preserves Japanese text without inserting spaces inside words. File transcription keeps its no-VAD behavior.
+- Long batch dictations are decoded in bounded pieces so a successful first segment cannot silently replace the whole take. A take just over the window keeps its ending instead of failing on a fragment shorter than the decoder minimum. Mixed-language spans no longer let the last language determine filler removal. Joining pieces preserves Japanese text without inserting spaces inside words. File transcription keeps its no-VAD behavior.
 
 ## [0.14.15] - 2026-10-04
 

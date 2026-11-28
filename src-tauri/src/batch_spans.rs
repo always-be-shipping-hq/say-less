@@ -8,6 +8,9 @@
 /// 30s at 16 kHz. The window these batch models are trained to hear.
 pub const BATCH_MAX_SAMPLES: usize = 30 * 16_000;
 
+/// Moonshine rejects inputs shorter than 100 ms at 16 kHz.
+const BATCH_MIN_SAMPLES: usize = 1_600;
+
 /// Ignore gaps shorter than 300ms so a cut does not land inside a word.
 pub const BATCH_MIN_SILENCE_SAMPLES: usize = 4_800;
 
@@ -15,11 +18,13 @@ pub const BATCH_MIN_SILENCE_SAMPLES: usize = 4_800;
 ///
 /// A span ends at the end of the latest long-enough silence that still fits,
 /// so the cut falls between words. A speech region with no such silence is
-/// hard-split at `max_samples`. Every sample belongs to exactly one span.
+/// hard-split at the cap, or earlier to leave a decodable final span.
+/// Every sample belongs to exactly one span.
 pub fn plan_batch_spans(len: usize, voiced: &[bool], max_samples: usize) -> Vec<(usize, usize)> {
     if len == 0 || max_samples == 0 {
         return Vec::new();
     }
+    let min_tail = BATCH_MIN_SAMPLES.min(max_samples.div_ceil(2));
     let mut spans = Vec::new();
     let mut start = 0;
     while start < len {
@@ -28,7 +33,7 @@ pub fn plan_batch_spans(len: usize, voiced: &[bool], max_samples: usize) -> Vec<
             spans.push((start, len));
             break;
         }
-        let window_end = start + max_samples;
+        let window_end = (start + max_samples).min(len - min_tail);
         let cut = latest_silence_cut(voiced, start, window_end, len).unwrap_or(window_end);
         let cut = if cut <= start { window_end } else { cut };
         spans.push((start, cut));
@@ -282,6 +287,29 @@ mod tests {
     }
 
     #[test]
+    fn thirty_seconds_plus_a_short_tail_returns_the_full_transcript() {
+        let len = BATCH_MAX_SAMPLES + 800; // 30.05 s at 16 kHz
+        for voiced in [Vec::new(), vec![true; len], vec![false; len]] {
+            let mut consumed = 0;
+            let text = transcribe_falling_back_to_spans(
+                len,
+                BATCH_MAX_SAMPLES,
+                |start, end| {
+                    if !(1_600..=BATCH_MAX_SAMPLES).contains(&(end - start)) {
+                        return Err("outside decoder window");
+                    }
+                    assert_eq!(start, consumed);
+                    consumed = end;
+                    Ok(if end == len { "ending" } else { "beginning" }.into())
+                },
+                || voiced,
+            );
+            assert_eq!(text.as_deref(), Ok("beginning ending"));
+            assert_eq!(consumed, len);
+        }
+    }
+
+    #[test]
     fn a_failed_long_buffer_comes_back_from_the_pieces() {
         let rate = 16_000;
         let len = 120 * rate;
@@ -418,10 +446,8 @@ mod tests {
             Vec::new,
         );
         assert_eq!(failed, Err("decoder unavailable"));
-        assert_eq!(
-            failed_ranges,
-            [(0, BATCH_MAX_SAMPLES), (BATCH_MAX_SAMPLES, samples.len())]
-        );
+        let split = samples.len() - BATCH_MIN_SAMPLES;
+        assert_eq!(failed_ranges, [(0, split), (split, samples.len())]);
         let mut retried = 0;
         let result = transcribe_falling_back_to_spans(
             samples.len(),
