@@ -2765,8 +2765,25 @@
         return;
       }
     }
-    if (!sState.picked.size)
-      data.screens.slice(0, 6).forEach((s) => sState.picked.add(s.path));
+    // Only an explicit pick belongs in either a read or an identity review.
+    for (const path of sState.picked)
+      if (!data.screens.some((screen) => screen.path === path)) sState.picked.delete(path);
+    const review = createScreenReview();
+    const label = h("input", { type: "text", maxlength: 64, autocomplete: "off",
+      "aria-label": "Who is in the selected screenshots?", placeholder: "Name (optional)" });
+    const confirm = h("button", { class: "btn small", onclick: () => {
+      try {
+        if (!review.confirm([...sState.picked], label.value)) return;
+        label.value = "";
+        sState.picked.clear();
+        paintGrid(); paintBtn();
+      } catch (error) { toast(error.message, "bad"); }
+    } }, "Suggest folder");
+    const skip = h("button", { class: "btn small", onclick: () => {
+      review.skip([...sState.picked]); label.value = ""; sState.picked.clear();
+      paintGrid(); paintBtn();
+    } }, "Skip or clear");
+    label.addEventListener("input", paintBtn);
     const grid = h("div", { class: "shots" });
     const out = h("div", { class: "stack" });
     const readBtn = h("button", { class: "btn lime", onclick: read });
@@ -2776,6 +2793,8 @@
         `Read ${sState.picked.size} screen${sState.picked.size === 1 ? "" : "s"}`,
       );
       readBtn.disabled = !sState.picked.size;
+      confirm.disabled = !sState.picked.size || !label.value.trim();
+      skip.disabled = !sState.picked.size;
     }
     function paintGrid() {
       grid.replaceChildren(
@@ -2798,6 +2817,7 @@
               },
             },
             h("img", { src: thumbUrl(s.path, 340), alt: "", loading: "lazy" }),
+            review.folder(s.path) ? h("span", { class: "chip" }, review.folder(s.path)) : null,
             h("span", { class: "tick" }, icon("check")),
           ),
         ),
@@ -2978,7 +2998,12 @@
         ),
         h("div", { style: "height:22px" }),
         screenFiles,
-        h("div", { class: "stack" }, grid, out),
+        h("div", { class: "stack" }, grid,
+          h("div", { class: "stack" },
+            h("strong", {}, "Who is in the selected screenshots?"),
+            h("small", {}, "Optional. Suggestions last for this view. Nothing is sent or moved."),
+            h("div", { class: "row" }, label, confirm, skip)),
+          out),
       ),
     );
     paintBtn();
