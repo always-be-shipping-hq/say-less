@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Studio can preview a folder name for screenshots you select and label. Suggestions last only for the current view and do not move files.
+
 ## [0.14.15] - 2026-10-04
 
 ### Fixed

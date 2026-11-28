@@ -947,6 +947,8 @@ class Studio:
         waits before anything appeared. One request means one wait."""
         page = (UI_DIR / "index.html").read_text()
         css = (UI_DIR / "studio.css").read_text()
+        review = (UI_DIR / "screen-review.js").read_text().replace("</script", "<\\/script")
+        page = page.replace('<script src="/app/screen-review.js"></script>', "")
         js = (UI_DIR / "studio.js").read_text().replace("</script", "<\\/script")
         try:
             boot = json.dumps(self.boot()).replace("</", "<\\/")
@@ -957,7 +959,7 @@ class Studio:
         base = "/s/" + self.b.DESKTOP_TOKEN if getattr(self.b, "DESKTOP_TOKEN", None) else ""
         page = page.replace('<script src="/app/studio.js"></script>',
                             "<script>window.__STUDIO_BASE__=" + json.dumps(base) +
-                            ";window.__BOOT__=" + boot + ";</script><script>" + js + "</script>")
+                            ";window.__BOOT__=" + boot + ";</script><script>" + review + "\n" + js + "</script>")
         data = page.encode()
         h.send_response(200)
         h.send_header("Content-Type", "text/html; charset=utf-8")

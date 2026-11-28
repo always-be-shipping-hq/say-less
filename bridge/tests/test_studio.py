@@ -374,6 +374,8 @@ class FirstScreenIsOneRequest(StudioCase):
         self.assertEqual(r.status, 200)
         self.assertNotIn('href="/app/studio.css"', body)
         self.assertNotIn('src="/app/studio.js"', body)
+        self.assertNotIn('src="/app/screen-review.js"', body)
+        self.assertLess(body.index("function createScreenReview"), body.index("const review = createScreenReview()"))
         self.assertIn("<style>", body)
         self.assertIn("window.__BOOT__=", body)
         raw = body.split("window.__BOOT__=", 1)[1].split(";</script>", 1)[0]
