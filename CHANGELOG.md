@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Long batch dictations are decoded in bounded pieces so a successful first segment cannot silently replace the whole take. File transcription keeps its no-VAD behavior.
+
 ## [0.14.15] - 2026-10-04
 
 ### Fixed

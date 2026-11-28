@@ -1,0 +1,345 @@
+//! How a long recording is cut before a batch speech model sees it.
+//!
+//! Most of these models are trained on about 30 seconds. A successful call on
+//! a longer buffer can still be only the start of the take, so audio past the
+//! safe window is split before the first call. An error inside that window
+//! is returned as-is.
+
+/// 30s at 16 kHz. The window these batch models are trained to hear.
+pub const BATCH_MAX_SAMPLES: usize = 30 * 16_000;
+
+/// Ignore gaps shorter than 300ms so a cut does not land inside a word.
+pub const BATCH_MIN_SILENCE_SAMPLES: usize = 4_800;
+
+/// Cut `[0, len)` into spans no longer than `max_samples`.
+///
+/// A span ends at the end of the latest long-enough silence that still fits,
+/// so the cut falls between words. A speech region with no such silence is
+/// hard-split at `max_samples`. Every sample belongs to exactly one span.
+pub fn plan_batch_spans(len: usize, voiced: &[bool], max_samples: usize) -> Vec<(usize, usize)> {
+    if len == 0 || max_samples == 0 {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while start < len {
+        let remaining = len - start;
+        if remaining <= max_samples {
+            spans.push((start, len));
+            break;
+        }
+        let window_end = start + max_samples;
+        let cut = latest_silence_cut(voiced, start, window_end, len).unwrap_or(window_end);
+        let cut = if cut <= start { window_end } else { cut };
+        spans.push((start, cut));
+        start = cut;
+    }
+    spans
+}
+
+/// Latest sample index where a silence of at least `BATCH_MIN_SILENCE_SAMPLES`
+/// can end without passing `window_end`. `None` when the window has no such gap.
+fn latest_silence_cut(
+    voiced: &[bool],
+    start: usize,
+    window_end: usize,
+    len: usize,
+) -> Option<usize> {
+    if voiced.len() != len || window_end <= start {
+        return None;
+    }
+    let mut index = start;
+    let mut best: Option<usize> = None;
+    while index < window_end {
+        let voiced_here = voiced.get(index).copied().unwrap_or(true);
+        if voiced_here {
+            index += 1;
+            continue;
+        }
+        let run_start = index;
+        // At the window edge only look far enough to qualify the gap.
+        let lookahead = window_end
+            .max(run_start.saturating_add(BATCH_MIN_SILENCE_SAMPLES))
+            .min(len);
+        while index < lookahead && !voiced[index] {
+            index += 1;
+        }
+        let run_end = index;
+        if run_end - run_start < BATCH_MIN_SILENCE_SAMPLES {
+            continue;
+        }
+        let cut = run_end.min(window_end);
+        if cut > start {
+            best = Some(cut);
+        }
+    }
+    best
+}
+
+/// Join chunk transcripts. Empty chunks add no extra space.
+pub fn join_span_texts(parts: &[String]) -> String {
+    parts
+        .iter()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Split before the first call when the buffer is longer than `max_samples`.
+/// A model that returns text for that whole buffer is not trusted: the text
+/// can be only the start of the take. Audio inside the window is one call,
+/// and an error there is returned without building a mask.
+pub fn transcribe_falling_back_to_spans<E, F, M>(
+    len: usize,
+    max_samples: usize,
+    mut transcribe_range: F,
+    voiced_mask: M,
+) -> Result<String, E>
+where
+    F: FnMut(usize, usize) -> Result<String, E>,
+    M: FnOnce() -> Vec<bool>,
+{
+    if max_samples > 0 && len > max_samples {
+        let voiced = voiced_mask();
+        let mut parts = Vec::new();
+        for (start, end) in plan_batch_spans(len, &voiced, max_samples) {
+            parts.push(transcribe_range(start, end)?);
+        }
+        return Ok(join_span_texts(&parts));
+    }
+    transcribe_range(0, len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mask(len: usize, speech: &[(usize, usize)]) -> Vec<bool> {
+        let mut voiced = vec![false; len];
+        for &(start, end) in speech {
+            for sample in voiced.iter_mut().take(end).skip(start) {
+                *sample = true;
+            }
+        }
+        voiced
+    }
+
+    fn hard_splits(len: usize, max_samples: usize) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        let mut start = 0;
+        while start < len {
+            let end = (start + max_samples).min(len);
+            if end == start {
+                break;
+            }
+            spans.push((start, end));
+            start = end;
+        }
+        spans
+    }
+
+    #[test]
+    fn long_input_is_split_and_all_text_comes_back() {
+        let rate = 16_000;
+        let len = 120 * rate;
+        let speech = [(0, 40 * rate), (41 * rate, 81 * rate), (82 * rate, len)];
+        let voiced = mask(len, &speech);
+        let spans = plan_batch_spans(len, &voiced, BATCH_MAX_SAMPLES);
+
+        assert!(
+            spans.len() >= 3,
+            "a 2-minute dictation must be split, got {} span(s)",
+            spans.len()
+        );
+        assert_eq!(spans.first().map(|span| span.0), Some(0));
+        assert_eq!(spans.last().map(|span| span.1), Some(len));
+        for window in spans.windows(2) {
+            assert_eq!(window[0].1, window[1].0, "spans must cover the audio once");
+        }
+        for &(start, end) in &spans {
+            assert!(end > start);
+            assert!(end - start <= BATCH_MAX_SAMPLES);
+        }
+
+        let parts: Vec<String> = spans
+            .iter()
+            .enumerate()
+            .map(|(index, _)| format!("piece{index}"))
+            .collect();
+        let text = join_span_texts(&parts);
+        for index in 0..spans.len() {
+            let word = format!("piece{index}");
+            assert!(
+                text.split_whitespace().any(|token| token == word),
+                "missing {word} in joined text",
+                word = word
+            );
+        }
+    }
+
+    #[test]
+    fn a_speech_region_longer_than_the_cap_is_hard_split() {
+        let len = 70 * 16_000;
+        let voiced = vec![true; len];
+        let spans = plan_batch_spans(len, &voiced, BATCH_MAX_SAMPLES);
+        let expected = hard_splits(len, BATCH_MAX_SAMPLES);
+        assert_eq!(spans, expected);
+        assert_eq!(spans.len(), 3, "70s of speech at a 30s cap is three spans");
+    }
+
+    #[test]
+    fn a_failed_long_buffer_comes_back_from_the_pieces() {
+        let rate = 16_000;
+        let len = 120 * rate;
+        let voiced = mask(
+            len,
+            &[(0, 40 * rate), (41 * rate, 81 * rate), (82 * rate, len)],
+        );
+        let mut calls = Vec::new();
+        let text = transcribe_falling_back_to_spans(
+            len,
+            BATCH_MAX_SAMPLES,
+            |start, end| {
+                calls.push(end - start);
+                Ok::<_, &str>(format!("piece-{start}"))
+            },
+            || voiced.clone(),
+        )
+        .expect("chunks must cover the dictation");
+        assert!(
+            calls.len() >= 3,
+            "a long take is split before the first call, got {}",
+            calls.len()
+        );
+        assert!(
+            calls.iter().all(|samples| *samples <= BATCH_MAX_SAMPLES),
+            "every call must stay inside the safe window"
+        );
+        assert!(
+            text.split_whitespace()
+                .any(|token| token.starts_with("piece-")),
+            "the joined pieces must be the result"
+        );
+    }
+
+    #[test]
+    fn a_truncated_success_on_a_long_take_is_not_shipped() {
+        let rate = 16_000;
+        let len = 90 * rate;
+        let voiced = vec![true; len];
+        let mut calls = Vec::new();
+        let text = transcribe_falling_back_to_spans(
+            len,
+            BATCH_MAX_SAMPLES,
+            |start, end| {
+                calls.push(end - start);
+                if end - start > BATCH_MAX_SAMPLES {
+                    Ok::<_, &str>("only-the-start".to_string())
+                } else {
+                    Ok(format!("piece-{start}"))
+                }
+            },
+            || voiced.clone(),
+        )
+        .expect("pieces cover the take");
+        assert_ne!(
+            text, "only-the-start",
+            "a model that returns only the start of a long take must not ship that prefix"
+        );
+        assert!(
+            calls.iter().all(|samples| *samples <= BATCH_MAX_SAMPLES),
+            "every call must stay inside the safe window"
+        );
+        assert!(
+            text.split_whitespace()
+                .any(|token| token.starts_with("piece-")),
+            "the joined pieces must be the result"
+        );
+    }
+
+    #[test]
+    fn audio_inside_the_window_stays_one_call() {
+        let mut calls = 0;
+        let text = transcribe_falling_back_to_spans(
+            BATCH_MAX_SAMPLES,
+            BATCH_MAX_SAMPLES,
+            |_, _| {
+                calls += 1;
+                Ok::<_, &str>("whole".to_string())
+            },
+            || panic!("mask must not be built when the audio is inside the window"),
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(text, "whole");
+    }
+
+    #[test]
+    fn an_error_inside_the_window_is_returned() {
+        let err = transcribe_falling_back_to_spans(
+            BATCH_MAX_SAMPLES,
+            BATCH_MAX_SAMPLES,
+            |_, _| Err::<String, &str>("nope"),
+            || panic!("mask must not be built when the audio is inside the window"),
+        );
+        assert_eq!(err, Err("nope"));
+    }
+
+    #[test]
+    fn a_failed_piece_is_not_dropped() {
+        let len = 90 * 16_000;
+        let voiced = vec![true; len];
+        let mut seen = 0;
+        let err = transcribe_falling_back_to_spans(
+            len,
+            BATCH_MAX_SAMPLES,
+            |start, end| {
+                assert!(end - start <= BATCH_MAX_SAMPLES);
+                seen += 1;
+                if seen == 1 {
+                    Ok::<_, &str>("first".to_string())
+                } else {
+                    Err("piece failed")
+                }
+            },
+            || voiced.clone(),
+        );
+        assert_eq!(err, Err("piece failed"));
+    }
+    #[test]
+    fn retry_after_a_failed_span_covers_the_original_take() {
+        let samples = vec![0.0_f32; BATCH_MAX_SAMPLES + 320];
+        let mut failed_ranges = vec![];
+        let failed = transcribe_falling_back_to_spans(
+            samples.len(),
+            BATCH_MAX_SAMPLES,
+            |start, end| {
+                failed_ranges.push((start, end));
+                if start == 0 {
+                    Ok("fixture".into())
+                } else {
+                    Err("decoder unavailable")
+                }
+            },
+            Vec::new,
+        );
+        assert_eq!(failed, Err("decoder unavailable"));
+        assert_eq!(
+            failed_ranges,
+            [(0, BATCH_MAX_SAMPLES), (BATCH_MAX_SAMPLES, samples.len())]
+        );
+        let mut retried = 0;
+        let result = transcribe_falling_back_to_spans(
+            samples.len(),
+            BATCH_MAX_SAMPLES,
+            |start, end| {
+                retried += samples[start..end].len();
+                Ok::<_, ()>("fixture".into())
+            },
+            Vec::new,
+        );
+        assert_eq!(retried, samples.len());
+        assert_eq!(result.unwrap(), "fixture fixture");
+    }
+}
